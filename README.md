@@ -17,7 +17,8 @@ Clone this repo
 npm install node-fetch@3
 ```
 
-- Downloads **all country flags** as SVGs into a `flags` folder.
+- With `--flags`, re-downloads **all country flags** as SVGs into a `flags` folder.
+- Keeps the hand-curated `island` flags from `src/countries-map.json`.
 - Generates **two JSON files**:
 
   1. `countries-array.json` – array of country objects (`name`, `capital`, `flag`).
@@ -86,7 +87,13 @@ Server behaviour can be tuned with `PORT`, `CFQ_ROUND_TIMEOUT_MS` and
 
 ## Sources
 
-This project fetches border data from the geo-countries dataset. All country data and earth textures are installed locally.
+All country data, borders and earth textures are served locally from `public/` — the app makes no third-party requests for map data.
+
+Borders are a simplified copy of the geo-countries dataset (`public/countries.geojson`, ~1 MB). To regenerate it:
+
+```bash
+npm run build:borders
+```
 
 Earth Textures:
 

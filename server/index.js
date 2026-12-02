@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
 
@@ -9,7 +10,7 @@ const MAX_PLAYERS = 12;
 const MAX_LOBBIES = 500;
 const MAX_QUESTIONS = 300;
 const MAX_NAME_LENGTH = 18;
-const MAX_SCORE = 1_000_000;
+const MAX_COUNTRY_LENGTH = 80;
 const VALID_QUESTION_TYPES = new Set(['flag', 'capital', 'name']);
 
 // A player who drops keeps their seat (and score) for this long so refreshes,
@@ -80,7 +81,7 @@ function cleanProblemSet(raw) {
   if (!Array.isArray(raw) || raw.length === 0) return null;
   const problems = [];
   for (const q of raw.slice(0, MAX_QUESTIONS)) {
-    const country = String(q?.country ?? '').slice(0, 80);
+    const country = String(q?.country ?? '').slice(0, MAX_COUNTRY_LENGTH);
     const type = VALID_QUESTION_TYPES.has(q?.type) ? q.type : 'flag';
     if (!country) continue;
     problems.push({ country, type });
@@ -88,15 +89,43 @@ function cleanProblemSet(raw) {
   return problems.length ? problems : null;
 }
 
-function clampScore(value) {
-  const n = Math.floor(Number(value));
-  if (!Number.isFinite(n)) return 0;
-  return Math.min(MAX_SCORE, Math.max(0, n));
+// Scoring lives here, not in the client: players only say which country they
+// clicked. Keep in step with the rules shown in the How to Play screen.
+const BASE_POINTS = 10;
+const FIRST_TRY_BONUS = 5;
+const SPEED_BONUS = 3;
+const SPEED_BONUS_MS = 10_000;
+// Slack on the turn timer for network lag before a correct answer counts as late.
+const TURN_TIMER_GRACE_MS = 3_000;
+
+function pointsFor(player, elapsedMs) {
+  let points = BASE_POINTS;
+  if (player.wrongGuesses === 0) points += FIRST_TRY_BONUS;
+  if (elapsedMs < SPEED_BONUS_MS) points += SPEED_BONUS;
+  return points + player.streak;
+}
+
+function nextQuestion(player) {
+  player.progress = Math.min(player.total, player.progress + 1);
+  player.wrongGuesses = 0;
+  player.questionStartedAt = Date.now();
+  if (player.progress >= player.total) player.finished = true;
+}
+
+// The id a client connects with is a secret: whoever presents it owns the seat.
+// Everything broadcast to other players uses this one-way public id instead.
+function publicIdFor(playerId) {
+  return createHash('sha256').update(`cfq:${playerId}`).digest('base64url').slice(0, 16);
+}
+
+function publicHostId(lobby) {
+  return lobby.players.get(lobby.hostId)?.publicId ?? null;
 }
 
 function makePlayer({ playerId, name, socketId, spectating }) {
   return {
     id: playerId,
+    publicId: publicIdFor(playerId),
     name,
     socketId,
     connected: true,
@@ -108,6 +137,10 @@ function makePlayer({ playerId, name, socketId, spectating }) {
     progress: 0,
     total: 0,
     finished: false,
+    // Server-side scoring state for the current question.
+    streak: 0,
+    wrongGuesses: 0,
+    questionStartedAt: 0,
   };
 }
 
@@ -123,7 +156,7 @@ function rank(players) {
 
 function publicPlayers(lobby) {
   const players = [...lobby.players.values()].map((p) => ({
-    id: p.id,
+    id: p.publicId,
     name: p.name,
     score: p.score,
     correctFirstTry: p.correctFirstTry,
@@ -149,7 +182,7 @@ function lobbyPayload(lobby) {
     code: lobby.code,
     phase: lobby.phase,
     settings: lobby.settings,
-    hostId: lobby.hostId,
+    hostId: publicHostId(lobby),
     roundNumber: lobby.roundNumber,
     lastStandings: lobby.phase === 'lobby' ? lobby.lastStandings : null,
     players: publicPlayers(lobby),
@@ -161,7 +194,7 @@ function lobbyPayload(lobby) {
 function standingsPayload(lobby) {
   const contenders = [...lobby.players.values()].filter((p) => !p.spectating);
   return rank(contenders).map((p, i) => ({
-    id: p.id,
+    id: p.publicId,
     name: p.name,
     score: p.score,
     correctFirstTry: p.correctFirstTry,
@@ -198,6 +231,9 @@ function startRound(lobby, problemSet) {
     p.correctFirstTry = 0;
     p.progress = 0;
     p.finished = false;
+    p.streak = 0;
+    p.wrongGuesses = 0;
+    p.questionStartedAt = lobby.roundStartedAt;
     // Anyone offline when the round starts sits it out rather than blocking it.
     p.spectating = !p.connected;
     p.total = p.spectating ? 0 : problemSet.length;
@@ -317,6 +353,10 @@ function joinLobby(io, socket, lobby, name) {
     return { ok: true, lobby: lobbyPayload(lobby), spectating: existing.spectating };
   }
 
+  if (lobby.banned.has(socket.data.playerId)) {
+    return { ok: false, error: 'The host removed you from this lobby' };
+  }
+
   const connectedCount = [...lobby.players.values()].filter((p) => p.connected).length;
   if (connectedCount >= MAX_PLAYERS) {
     return { ok: false, error: 'Lobby is full' };
@@ -358,11 +398,15 @@ io.use((socket, next) => {
   // Identity is the durable player id, not the socket id, so a reconnect keeps
   // your seat and score instead of leaving a ghost behind in the round.
   socket.data.playerId = playerId || `anon-${socket.id}`;
+  socket.data.publicId = publicIdFor(socket.data.playerId);
   socket.data.lobbyCode = null;
   next();
 });
 
 io.on('connection', (socket) => {
+  // Tell the client which public id is "me" in lobby payloads.
+  socket.emit('session', { playerId: socket.data.publicId });
+
   const ack = (fn, payload) => {
     if (typeof fn === 'function') fn(payload);
   };
@@ -392,6 +436,8 @@ io.on('connection', (socket) => {
       roundDeadline: null,
       lastStandings: null,
       players: new Map(),
+      // Secret ids of kicked players, so a kick can't be undone by rejoining.
+      banned: new Set(),
       createdAt: Date.now(),
       lastActivity: Date.now(),
     };
@@ -445,12 +491,15 @@ io.on('connection', (socket) => {
     const player = lobby.players.get(socket.data.playerId);
     const rejoinedRound =
       lobby.phase === 'playing' && wasMember && !player.spectating && !player.finished;
+    // The client restarts the question's clock, so the server does too.
+    if (rejoinedRound) player.questionStartedAt = Date.now();
     ack(cb, {
       ...result,
       resumed: wasMember,
       // Hand the questions back so a refresh mid-round can pick up where it left off.
       problemSet: rejoinedRound ? lobby.problemSet : null,
       progress: rejoinedRound ? player.progress : 0,
+      streak: rejoinedRound ? player.streak : 0,
     });
     emitLobby(io, lobby);
   });
@@ -481,14 +530,15 @@ io.on('connection', (socket) => {
     emitLobby(io, current.lobby);
   });
 
-  socket.on('lobby:kick', ({ playerId } = {}) => {
+  socket.on('lobby:kick', ({ playerId: targetPublicId } = {}) => {
     const current = currentLobby(socket);
     if (!current) return;
     const { lobby } = current;
     if (lobby.hostId !== socket.data.playerId) return;
-    if (playerId === lobby.hostId) return;
-    const target = lobby.players.get(playerId);
-    if (!target) return;
+    const target = [...lobby.players.values()].find((p) => p.publicId === targetPublicId);
+    if (!target || target.id === lobby.hostId) return;
+    const playerId = target.id;
+    lobby.banned.add(playerId);
     const targetSocket = io.sockets.sockets.get(target.socketId);
     if (targetSocket) {
       targetSocket.leave(lobby.code);
@@ -534,33 +584,95 @@ io.on('connection', (socket) => {
     ack(cb, { ok: true });
   });
 
-  const handleProgress = ({ score, correctFirstTry, progress, done } = {}, cb) => {
+  // Shared guard for in-round events: returns the player if they're answering
+  // the question the server thinks they're on.
+  function activePlayer(index, cb) {
     const current = currentLobby(socket);
     if (!current) {
       ack(cb, { ok: false, error: 'Not in a lobby' });
-      return;
+      return null;
     }
     const { lobby, player } = current;
-    if (lobby.phase !== 'playing' || player.spectating) {
+    if (lobby.phase !== 'playing' || player.spectating || player.finished) {
       // Round already closed (or you're watching) — drop it, don't reopen anything.
       ack(cb, { ok: false, stale: true });
+      return null;
+    }
+    if (index !== undefined && Number(index) !== player.progress) {
+      ack(cb, { ok: false, stale: true, ...scoreState(player) });
+      return null;
+    }
+    return current;
+  }
+
+  function scoreState(player) {
+    return {
+      score: player.score,
+      correctFirstTry: player.correctFirstTry,
+      streak: player.streak,
+      progress: player.progress,
+      finished: player.finished,
+    };
+  }
+
+  function afterMove(lobby, player, cb, result) {
+    lobby.lastActivity = Date.now();
+    emitLobby(io, lobby);
+    // Ack before a possible quiz:finished so the client has its final score.
+    ack(cb, { ok: true, ...result, ...scoreState(player) });
+    maybeFinishRound(io, lobby);
+  }
+
+  socket.on('quiz:answer', ({ index, country } = {}, cb) => {
+    const current = activePlayer(index, cb);
+    if (!current) return;
+    const { lobby, player } = current;
+    const question = lobby.problemSet[player.progress];
+    const guess = String(country ?? '').slice(0, MAX_COUNTRY_LENGTH);
+
+    if (guess !== question.country) {
+      player.wrongGuesses += 1;
+      player.streak = 0;
+      afterMove(lobby, player, cb, { correct: false, points: 0 });
       return;
     }
 
-    player.score = clampScore(score);
-    player.correctFirstTry = clampScore(correctFirstTry);
-    if (Number.isFinite(Number(progress))) {
-      player.progress = Math.min(player.total, Math.max(0, Math.floor(Number(progress))));
+    const elapsedMs = Date.now() - player.questionStartedAt;
+    const turnTimer = Number(lobby.settings?.turnTimer) || 0;
+    const late = turnTimer > 0 && elapsedMs > turnTimer * 1_000 + TURN_TIMER_GRACE_MS;
+    let points = 0;
+    if (late) {
+      player.streak = 0;
+    } else {
+      points = pointsFor(player, elapsedMs);
+      player.score += points;
+      if (player.wrongGuesses === 0) player.correctFirstTry += 1;
+      player.streak += 1;
     }
+    nextQuestion(player);
+    afterMove(lobby, player, cb, { correct: true, late, points });
+  });
+
+  // Skipping (Next Question) and running out of time both move on for nothing.
+  socket.on('quiz:skip', ({ index } = {}, cb) => {
+    const current = activePlayer(index, cb);
+    if (!current) return;
+    const { lobby, player } = current;
+    player.streak = 0;
+    nextQuestion(player);
+    afterMove(lobby, player, cb, { correct: false, points: 0 });
+  });
+
+  // Only `done` is honoured: score and progress come from quiz:answer/quiz:skip.
+  const handleProgress = ({ done } = {}, cb) => {
+    const current = activePlayer(undefined, cb);
+    if (!current) return;
+    const { lobby, player } = current;
     if (done) {
       player.finished = true;
       player.progress = player.total;
     }
-    lobby.lastActivity = Date.now();
-
-    emitLobby(io, lobby);
-    maybeFinishRound(io, lobby);
-    ack(cb, { ok: true });
+    afterMove(lobby, player, cb, {});
   };
 
   socket.on('quiz:progress', handleProgress);

@@ -84,13 +84,16 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-async function playRound(socket, score, questionCount = QUESTIONS.length) {
-  return call(socket, 'quiz:progress', {
-    score,
-    correctFirstTry: 1,
-    progress: questionCount,
-    done: true,
-  });
+// Answers every question; `correct` picks how many are right (the rest skip).
+async function playRound(socket, correct = QUESTIONS.length) {
+  let last;
+  for (let i = 0; i < QUESTIONS.length; i++) {
+    last =
+      i < correct
+        ? await call(socket, 'quiz:answer', { index: i, country: QUESTIONS[i].country })
+        : await call(socket, 'quiz:skip', { index: i });
+  }
+  return last;
 }
 
 const tests = [];
@@ -109,8 +112,8 @@ test('a finished round leaves the lobby joinable', async () => {
   assert((await started).problemSet.length === 2, 'guest never received the questions');
 
   const finished = nextEvent(host, 'quiz:finished');
-  await playRound(host, 30);
-  await playRound(guest, 20);
+  await playRound(host, 2);
+  await playRound(guest, 1);
   const result = await finished;
 
   assert(result.standings[0].name === 'Host', 'standings are not ranked by score');
@@ -131,7 +134,7 @@ test('an idle player cannot wedge the lobby shut', async () => {
   const { lobby } = await call(host, 'lobby:create', { name: 'Host', settings: {} });
   await call(idle, 'lobby:join', { code: lobby.code, name: 'Idle' });
   await call(host, 'quiz:start', { problemSet: QUESTIONS });
-  await playRound(host, 30); // the idle player never reports anything
+  await playRound(host); // the idle player never reports anything
 
   // Joining mid-round is allowed: you watch this round and play the next one.
   const late = client('late');
@@ -163,7 +166,7 @@ test('a disconnected player does not hold the round open', async () => {
   const finished = nextEvent(host, 'quiz:finished');
   dropper.close();
   await wait(200);
-  await playRound(host, 30);
+  await playRound(host);
   const result = await finished;
   assert(result.reason === 'complete', `unexpected finish reason: ${result.reason}`);
 });
@@ -197,7 +200,7 @@ test('reconnecting mid-round restores the seat, score and progress', async () =>
   const { lobby } = await call(host, 'lobby:create', { name: 'Host', settings: {} });
   await call(first, 'lobby:join', { code: lobby.code, name: 'Rejoiner' });
   await call(host, 'quiz:start', { problemSet: QUESTIONS });
-  await call(first, 'quiz:progress', { score: 12, correctFirstTry: 1, progress: 1 });
+  const answered = await call(first, 'quiz:answer', { index: 0, country: 'France' });
   first.close();
   await wait(200);
 
@@ -209,7 +212,40 @@ test('reconnecting mid-round restores the seat, score and progress', async () =>
   assert(resumed.problemSet?.length === 2, 'resume did not return the live questions');
   assert(resumed.progress === 1, `resume lost progress: ${resumed.progress}`);
   const mine = resumed.lobby.players.find((p) => p.name === 'Rejoiner');
-  assert(mine.score === 12, `resume lost the score: ${mine.score}`);
+  assert(mine.score === answered.score, `resume lost the score: ${mine.score}`);
+  assert(resumed.streak === 1, `resume lost the streak: ${resumed.streak}`);
+});
+
+test('the server scores answers and ignores client-sent scores', async () => {
+  const host = client('host');
+  await ready(host);
+  await call(host, 'lobby:create', { name: 'Host', settings: {} });
+  await call(host, 'quiz:start', { problemSet: QUESTIONS });
+
+  // A client claiming a score gets nothing for it.
+  await call(host, 'quiz:progress', { score: 999_999, correctFirstTry: 99, progress: 2 });
+  let sync = await call(host, 'lobby:sync');
+  let me = sync.lobby.players[0];
+  assert(me.score === 0 && me.progress === 0, 'client-sent score or progress was trusted');
+
+  // Answering the wrong question number is ignored.
+  const stale = await call(host, 'quiz:answer', { index: 1, country: 'Japan' });
+  assert(!stale.ok && stale.stale, 'an out-of-order answer was accepted');
+
+  const wrong = await call(host, 'quiz:answer', { index: 0, country: 'Spain' });
+  assert(wrong.ok && !wrong.correct && wrong.score === 0, 'a wrong answer scored');
+  const right = await call(host, 'quiz:answer', { index: 0, country: 'France' });
+  // 10 base + 3 speed, no first-try bonus after a miss, no streak yet.
+  assert(right.correct && right.points === 13, `unexpected points: ${right.points}`);
+  assert(right.correctFirstTry === 0, 'a second attempt counted as first try');
+
+  const finished = nextEvent(host, 'quiz:finished');
+  const second = await call(host, 'quiz:answer', { index: 1, country: 'Japan' });
+  // 10 base + 5 first try + 3 speed + 1 streak.
+  assert(second.points === 19, `unexpected points: ${second.points}`);
+  assert(second.finished, 'answering the last question did not finish the player');
+  const result = await finished;
+  assert(result.standings[0].score === 32, `wrong final score: ${result.standings[0].score}`);
 });
 
 test('the host role moves on when the host leaves', async () => {
@@ -232,6 +268,42 @@ test('the host role moves on when the host leaves', async () => {
 
   const start = await call(guest, 'quiz:start', { problemSet: QUESTIONS });
   assert(start.ok, `new host could not start a round: ${start.error}`);
+});
+
+test('lobby payloads never leak the secret player id', async () => {
+  const hostSecret = `test-secret-${Math.random().toString(36).slice(2)}`;
+  const host = io(URL, { transports: ['websocket'], auth: { playerId: hostSecret }, reconnection: false });
+  clients.push(host);
+  const session = nextEvent(host, 'session');
+  const guest = client('guest');
+  await Promise.all([ready(host), ready(guest)]);
+  const { playerId: hostPublicId } = await session;
+  assert(hostPublicId && hostPublicId !== hostSecret, 'session did not hand out a public id');
+
+  const { lobby } = await call(host, 'lobby:create', { name: 'Host', settings: {} });
+  const joined = await call(guest, 'lobby:join', { code: lobby.code, name: 'Guest' });
+  const seen = JSON.stringify(joined.lobby);
+  assert(!seen.includes(hostSecret), 'the host secret was sent to another player');
+  assert(joined.lobby.hostId === hostPublicId, 'hostId is not the public id');
+
+  // A guest that knows the host's public id still cannot take the seat.
+  const impostor = io(URL, { transports: ['websocket'], auth: { playerId: hostPublicId }, reconnection: false });
+  clients.push(impostor);
+  await ready(impostor);
+  const hijack = await call(impostor, 'lobby:resume', { code: lobby.code });
+  assert(!hijack.resumed, 'the public id was accepted as the host identity');
+
+  // Kicking works with the public id.
+  const guestEntry = joined.lobby.players.find((p) => p.name === 'Guest');
+  const kicked = nextEvent(guest, 'lobby:kicked');
+  host.emit('lobby:kick', { playerId: guestEntry.id });
+  await kicked;
+
+  // A kicked player can't walk straight back in.
+  const rejoin = await call(guest, 'lobby:join', { code: lobby.code, name: 'Guest' });
+  assert(!rejoin.ok, 'a kicked player was able to rejoin');
+  const resume = await call(guest, 'lobby:resume', { code: lobby.code });
+  assert(!resume.ok, 'a kicked player was able to resume');
 });
 
 test('malformed input is rejected instead of corrupting a lobby', async () => {

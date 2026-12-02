@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   connectSocket,
-  getPlayerId,
-  getSocket,
+  emit,
+  getPublicPlayerId,
+  isSocketConnected,
   loadLobbyCode,
+  onPublicPlayerId,
   loadPlayerName,
   rememberLobbyCode,
   savePlayerName,
@@ -22,7 +24,8 @@ export default function useLobby({
   onRoundStart,
   onRoundFinish,
 } = {}) {
-  const playerId = getPlayerId();
+  // Public id from the server; matches `player.id` / `hostId` in lobby payloads.
+  const [playerId, setPlayerId] = useState(getPublicPlayerId);
   const [lobby, setLobby] = useState(null);
   const [status, setStatus] = useState('connecting');
   const [error, setError] = useState('');
@@ -40,99 +43,122 @@ export default function useLobby({
     nameRef.current = playerName;
   }, [playerName]);
 
+  useEffect(() => onPublicPlayerId(setPlayerId), []);
+
   useEffect(() => {
-    // Solo players never touch the network.
+    // Solo players never touch the network (or download the socket client).
     if (!enabled) return undefined;
-    const socket = connectSocket();
+    let cancelled = false;
+    let detach = () => {};
 
-    const applyLobby = (payload) => {
-      setLobby(payload);
-      rememberLobbyCode(payload?.code);
-    };
+    function attach(socket) {
+      const applyLobby = (payload) => {
+        setLobby(payload);
+        rememberLobbyCode(payload?.code);
+      };
 
-    const clearLobby = () => {
-      setLobby(null);
-      rememberLobbyCode(null);
-    };
+      const clearLobby = () => {
+        setLobby(null);
+        rememberLobbyCode(null);
+      };
 
-    const onConnect = () => {
-      setStatus('online');
-      setError('');
+      const onConnect = () => {
+        setStatus('online');
+        setError('');
 
-      const code = loadLobbyCode();
-      if (!code) return;
-      socket.emit(
-        'lobby:resume',
-        { code, name: nameRef.current || undefined },
-        (res) => {
-          if (!res?.ok) {
-            clearLobby();
-            return;
+        const code = loadLobbyCode();
+        if (!code) return;
+        socket.emit(
+          'lobby:resume',
+          { code, name: nameRef.current || undefined },
+          (res) => {
+            if (!res?.ok) {
+              clearLobby();
+              return;
+            }
+            applyLobby(res.lobby);
+            if (res.problemSet?.length) {
+              // Refreshed or dropped mid-round — rejoin the round in progress.
+              callbacksRef.current.onRoundStart?.({
+                ...res.lobby,
+                problemSet: res.problemSet,
+                progress: res.progress,
+                streak: res.streak,
+                resumed: true,
+              });
+            }
           }
-          applyLobby(res.lobby);
-          if (res.problemSet?.length) {
-            // Refreshed or dropped mid-round — rejoin the round in progress.
-            callbacksRef.current.onRoundStart?.({
-              ...res.lobby,
-              problemSet: res.problemSet,
-              progress: res.progress,
-              resumed: true,
-            });
-          }
-        }
-      );
-    };
+        );
+      };
 
-    const onDisconnect = (reason) => {
-      setStatus(reason === 'io client disconnect' ? 'idle' : 'offline');
-    };
+      const onDisconnect = (reason) => {
+        setStatus(reason === 'io client disconnect' ? 'idle' : 'offline');
+      };
 
-    const onConnectError = () => {
-      setStatus('error');
-      setError(CONNECT_HELP);
-    };
+      const onConnectError = () => {
+        setStatus('error');
+        setError(CONNECT_HELP);
+      };
 
-    const onLobbyUpdate = applyLobby;
+      const onLobbyUpdate = applyLobby;
 
-    const onQuizStarted = (payload) => {
-      applyLobby({ ...payload, problemSet: null });
-      callbacksRef.current.onRoundStart?.(payload);
-    };
+      const onQuizStarted = (payload) => {
+        applyLobby({ ...payload, problemSet: null });
+        callbacksRef.current.onRoundStart?.(payload);
+      };
 
-    const onQuizFinished = (payload) => {
-      callbacksRef.current.onRoundFinish?.(payload);
-    };
+      const onQuizFinished = (payload) => {
+        callbacksRef.current.onRoundFinish?.(payload);
+      };
 
-    const onKicked = () => {
-      clearLobby();
-      setNotice('The host removed you from the lobby.');
-    };
+      const onKicked = () => {
+        clearLobby();
+        setNotice('The host removed you from the lobby.');
+      };
 
-    const onTakeover = () => {
-      clearLobby();
-      setNotice('This lobby was opened in another tab.');
-    };
+      const onTakeover = () => {
+        clearLobby();
+        setNotice('This lobby was opened in another tab.');
+      };
 
-    socket.on('connect', onConnect);
-    socket.on('disconnect', onDisconnect);
-    socket.on('connect_error', onConnectError);
-    socket.on('lobby:update', onLobbyUpdate);
-    socket.on('quiz:started', onQuizStarted);
-    socket.on('quiz:finished', onQuizFinished);
-    socket.on('lobby:kicked', onKicked);
-    socket.on('lobby:takeover', onTakeover);
+      socket.on('connect', onConnect);
+      socket.on('disconnect', onDisconnect);
+      socket.on('connect_error', onConnectError);
+      socket.on('lobby:update', onLobbyUpdate);
+      socket.on('quiz:started', onQuizStarted);
+      socket.on('quiz:finished', onQuizFinished);
+      socket.on('lobby:kicked', onKicked);
+      socket.on('lobby:takeover', onTakeover);
 
-    if (socket.connected) onConnect();
+      if (socket.connected) onConnect();
+
+      return () => {
+        socket.off('connect', onConnect);
+        socket.off('disconnect', onDisconnect);
+        socket.off('connect_error', onConnectError);
+        socket.off('lobby:update', onLobbyUpdate);
+        socket.off('quiz:started', onQuizStarted);
+        socket.off('quiz:finished', onQuizFinished);
+        socket.off('lobby:kicked', onKicked);
+        socket.off('lobby:takeover', onTakeover);
+      };
+    }
+
+    connectSocket().then(
+      (socket) => {
+        if (cancelled) return;
+        detach = attach(socket);
+      },
+      () => {
+        if (cancelled) return;
+        setStatus('error');
+        setError(CONNECT_HELP);
+      }
+    );
 
     return () => {
-      socket.off('connect', onConnect);
-      socket.off('disconnect', onDisconnect);
-      socket.off('connect_error', onConnectError);
-      socket.off('lobby:update', onLobbyUpdate);
-      socket.off('quiz:started', onQuizStarted);
-      socket.off('quiz:finished', onQuizFinished);
-      socket.off('lobby:kicked', onKicked);
-      socket.off('lobby:takeover', onTakeover);
+      cancelled = true;
+      detach();
     };
   }, [enabled]);
 
@@ -140,78 +166,95 @@ export default function useLobby({
     setPlayerName(name);
     nameRef.current = name;
     savePlayerName(name);
-    if (getSocket().connected) getSocket().emit('lobby:name', { name });
+    if (isSocketConnected()) emit('lobby:name', { name });
   }, []);
 
   const create = useCallback((settings) => {
     setError('');
     setNotice('');
-    connectSocket().emit(
-      'lobby:create',
-      { name: nameRef.current || 'Player', settings },
-      (res) => {
-        if (!res?.ok) {
-          setError(res?.error || 'Could not create lobby');
-          return;
+    connectSocket().then((socket) =>
+      socket.emit(
+        'lobby:create',
+        { name: nameRef.current || 'Player', settings },
+        (res) => {
+          if (!res?.ok) {
+            setError(res?.error || 'Could not create lobby');
+            return;
+          }
+          setLobby(res.lobby);
+          rememberLobbyCode(res.lobby.code);
         }
-        setLobby(res.lobby);
-        rememberLobbyCode(res.lobby.code);
-      }
+      )
     );
   }, []);
 
   const join = useCallback((code, onJoined) => {
     setError('');
     setNotice('');
-    connectSocket().emit(
-      'lobby:join',
-      { code, name: nameRef.current || 'Player' },
-      (res) => {
-        if (!res?.ok) {
-          setError(res?.error || 'Could not join lobby');
-          return;
+    connectSocket().then((socket) =>
+      socket.emit(
+        'lobby:join',
+        { code, name: nameRef.current || 'Player' },
+        (res) => {
+          if (!res?.ok) {
+            setError(res?.error || 'Could not join lobby');
+            return;
+          }
+          setLobby(res.lobby);
+          rememberLobbyCode(res.lobby.code);
+          onJoined?.(res);
         }
-        setLobby(res.lobby);
-        rememberLobbyCode(res.lobby.code);
-        onJoined?.(res);
-      }
+      )
     );
   }, []);
 
   const leave = useCallback(() => {
-    getSocket().emit('lobby:leave');
+    emit('lobby:leave');
     setLobby(null);
     rememberLobbyCode(null);
   }, []);
 
   const updateSettings = useCallback((settings) => {
-    if (!getSocket().connected) return;
-    getSocket().emit('lobby:settings', { settings });
+    if (!isSocketConnected()) return;
+    emit('lobby:settings', { settings });
   }, []);
 
   const kick = useCallback((targetId) => {
-    getSocket().emit('lobby:kick', { playerId: targetId });
+    emit('lobby:kick', { playerId: targetId });
   }, []);
 
   const startRound = useCallback((problemSet) => {
     setError('');
-    getSocket().emit('quiz:start', { problemSet }, (res) => {
+    emit('quiz:start', { problemSet }, (res) => {
       if (!res?.ok) setError(res?.error || 'Could not start the round');
     });
   }, []);
 
   const reportProgress = useCallback((update, onAck) => {
-    getSocket().emit('quiz:progress', update, (res) => onAck?.(res));
+    emit('quiz:progress', update, (res) => onAck?.(res));
+  }, []);
+
+  // The server checks the answer and decides the points; the ack carries the
+  // authoritative score, streak and progress.
+  const submitAnswer = useCallback((index, country, onAck) => {
+    emit('quiz:answer', { index, country }, (res) => onAck?.(res));
+  }, []);
+
+  const skipQuestion = useCallback((index, onAck) => {
+    emit('quiz:skip', { index }, (res) => onAck?.(res));
   }, []);
 
   const endRound = useCallback(() => {
-    getSocket().emit('quiz:end-round');
+    emit('quiz:end-round');
   }, []);
 
   const retryConnection = useCallback(() => {
     setError('');
     setStatus('connecting');
-    connectSocket();
+    connectSocket().catch(() => {
+      setStatus('error');
+      setError(CONNECT_HELP);
+    });
   }, []);
 
   const me = useMemo(
@@ -229,6 +272,8 @@ export default function useLobby({
       kick,
       startRound,
       reportProgress,
+      submitAnswer,
+      skipQuestion,
       endRound,
       retryConnection,
       clearNotice: () => setNotice(''),
@@ -243,6 +288,8 @@ export default function useLobby({
       kick,
       startRound,
       reportProgress,
+      submitAnswer,
+      skipQuestion,
       endRound,
       retryConnection,
     ]
@@ -253,7 +300,7 @@ export default function useLobby({
     playerName,
     lobby,
     me,
-    isHost: Boolean(lobby && lobby.hostId === playerId),
+    isHost: Boolean(lobby && playerId && lobby.hostId === playerId),
     isSpectating: Boolean(me?.spectating),
     status,
     error,

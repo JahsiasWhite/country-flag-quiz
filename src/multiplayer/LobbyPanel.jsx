@@ -1,26 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { QUESTION_TYPES } from '../constants';
+import { QUESTION_TYPES, TURN_TIMER_OPTIONS } from '../constants';
 import Select from '../Select';
-
-function readCodeFromUrl() {
-  try {
-    const code = new URLSearchParams(window.location.search).get('lobby');
-    return (code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
-  } catch {
-    return '';
-  }
-}
-
-function stripCodeFromUrl() {
-  try {
-    const url = new URL(window.location.href);
-    if (!url.searchParams.has('lobby')) return;
-    url.searchParams.delete('lobby');
-    window.history.replaceState({}, '', url);
-  } catch {
-    /* ignore */
-  }
-}
+import { readCodeFromUrl, stripCodeFromUrl } from './invite';
 
 async function copyText(text) {
   try {
@@ -151,6 +132,8 @@ export default function LobbyPanel({
 
   async function copyInvite() {
     const url = new URL(window.location.href);
+    url.search = '';
+    url.hash = '';
     url.searchParams.set('lobby', lobby.code);
     if (await copyText(url.toString())) setCopied('link');
   }
@@ -300,13 +283,11 @@ export default function LobbyPanel({
           value={turnTimer}
           onChange={(e) => onSettingsChange?.({ turnTimer: Number(e.target.value) })}
         >
-          <option value={0}>Off</option>
-          <option value={10}>10 seconds</option>
-          <option value={15}>15 seconds</option>
-          <option value={20}>20 seconds</option>
-          <option value={30}>30 seconds</option>
-          <option value={45}>45 seconds</option>
-          <option value={60}>60 seconds</option>
+          {TURN_TIMER_OPTIONS.map((s) => (
+            <option key={s} value={s}>
+              {s === 0 ? 'Off' : `${s} seconds`}
+            </option>
+          ))}
         </Select>
       </div>
 
@@ -336,9 +317,9 @@ export default function LobbyPanel({
           <button type="button" className="lobby-chip" onClick={copyCode}>
             {copied === 'code' ? 'Copied!' : 'Copy code'}
           </button>
-          {/* <button type="button" className="lobby-chip" onClick={copyInvite}>
+          <button type="button" className="lobby-chip" onClick={copyInvite}>
             {copied === 'link' ? 'Copied!' : 'Copy invite link'}
-          </button> */}
+          </button>
         </div>
       </div>
 
@@ -364,7 +345,7 @@ export default function LobbyPanel({
             {playing
               ? ` · ${stillPlaying} still answering`
               : isHost
-                ? ' · Share the code, then start'
+                ? ' · Share the code or invite link, then start'
                 : ' · Waiting for host to start'}
             {lobby.settings?.turnTimer > 0 &&
               ` · ${lobby.settings.turnTimer}s per country`}

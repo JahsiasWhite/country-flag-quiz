@@ -11,14 +11,26 @@ import {
   BORDER_LINE_COLOR_CORRECT,
   BORDER_LINE_COLOR_WRONG,
   QUESTION_TYPES,
+  TURN_TIMER_OPTIONS,
 } from './constants';
 import { getCountryFocus } from './geoUtils';
 import LobbyPanel from './multiplayer/LobbyPanel';
+import { readCodeFromUrl } from './multiplayer/invite';
 import useLobby from './multiplayer/useLobby';
 import Select from './Select';
 import './QuizMenu.css';
 
 const HIGHLIGHT_FLASH_MS = 3000;
+
+/** Unbiased Fisher–Yates shuffle (sort(() => Math.random() - 0.5) is not). */
+function shuffle(items) {
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
 
 const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
   // Quiz Configuration
@@ -27,8 +39,11 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
   const [ignoreIslands, setIgnoreIslands] = useState(false);
   const [turnTimer, setTurnTimer] = useState(0); // seconds per question; 0 = off
 
+  // An invite link (?lobby=CODE) opens straight onto the multiplayer tab.
+  const [arrivedWithInvite] = useState(() => readCodeFromUrl().length === 4);
+
   // Quiz State
-  const [isOpen, setIsOpen] = useState(false);
+  const [isOpen, setIsOpen] = useState(arrivedWithInvite);
   const [quizMode, setQuizMode] = useState(false);
   const [quizQuestion, setQuizQuestion] = useState(null);
   const [showSummary, setShowSummary] = useState(false);
@@ -38,11 +53,11 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
 
   // Scoring & Progress
   const [score, setScore] = useState(0);
-  const [totalAttempts, setTotalAttempts] = useState(0);
+  // Questions finished this quiz (correct, timed out or skipped).
+  const [answeredCount, setAnsweredCount] = useState(0);
   const [correctFirstTry, setCorrectFirstTry] = useState(0);
   const [streak, setStreak] = useState(0);
   const [maxStreak, setMaxStreak] = useState(0);
-  const [questionHistory, setQuestionHistory] = useState([]);
 
   // Timer & Feedback
   const [timeElapsed, setTimeElapsed] = useState(0);
@@ -51,7 +66,7 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
   const [showFeedback, setShowFeedback] = useState(false);
 
   // Multiplayer
-  const [playMode, setPlayMode] = useState('solo'); // solo | multi
+  const [playMode, setPlayMode] = useState(arrivedWithInvite ? 'multi' : 'solo'); // solo | multi
   const [isMultiplayer, setIsMultiplayer] = useState(false);
   const [standings, setStandings] = useState([]);
   const isMultiplayerRef = useRef(false);
@@ -75,14 +90,11 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
   const questionTimerRef = useRef(null);
   const quizRef = useRef(null);
   const questionStartTimeRef = useRef(null);
+  const feedbackTimerRef = useRef(null);
 
   useEffect(() => {
     isMultiplayerRef.current = isMultiplayer;
   }, [isMultiplayer]);
-
-  useEffect(() => {
-    turnTimerRef.current = turnTimer;
-  }, [turnTimer]);
 
   useEffect(() => {
     scoreRef.current = score;
@@ -107,28 +119,61 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
     setShowSummary(true);
   }
 
-  function publishScore(done = false) {
+  // Tell the server we're done (finished or ended early). Points never travel
+  // this way: the server scores each answer itself.
+  function reportDone() {
     if (!isMultiplayerRef.current) return;
-    multiplayerRef.current.actions.reportProgress({
-      score: scoreRef.current,
-      correctFirstTry: correctFirstTryRef.current,
-      progress: answeredRef.current,
-      done,
-    });
+    multiplayerRef.current.actions.reportProgress({ done: true });
   }
 
-  // Calculate metrics
+  // Adopt the server's numbers for score, first-try count and streak.
+  function applyServerScore(res) {
+    if (!res || res.score == null) return;
+    setScore(res.score);
+    scoreRef.current = res.score;
+    setCorrectFirstTry(res.correctFirstTry);
+    correctFirstTryRef.current = res.correctFirstTry;
+    setStreak(res.streak);
+    setMaxStreak((prev) => Math.max(prev, res.streak));
+  }
+
+  function skipOnServer(question) {
+    if (!isMultiplayerRef.current || !question) return;
+    multiplayerRef.current.actions.skipQuestion(question.index, applyServerScore);
+  }
+
+  // Share of finished questions answered correctly on the first try. Timeouts
+  // and skips count as misses; questions never reached don't count at all.
   const accuracy =
-    totalAttempts === 0
+    answeredCount === 0
       ? 0
-      : Math.round((correctFirstTry / totalAttempts) * 100);
-  // const averageTime =
-  //   questionHistory.length === 0
-  //     ? 0
-  //     : Math.round(
-  //         questionHistory.reduce((sum, q) => sum + q.timeSpent, 0) /
-  //           questionHistory.length
-  //       );
+      : Math.round((correctFirstTry / answeredCount) * 100);
+
+  // One timer for the toast, so an older message's timeout can't hide a newer one.
+  function flashFeedback(type, message, durationMs) {
+    clearTimeout(feedbackTimerRef.current);
+    setFeedbackType(type);
+    setFeedback(message);
+    setShowFeedback(true);
+    feedbackTimerRef.current = setTimeout(() => {
+      feedbackTimerRef.current = null;
+      setShowFeedback(false);
+    }, durationMs);
+  }
+
+  function hideFeedback() {
+    clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = null;
+    setShowFeedback(false);
+  }
+
+  // Finish the current question and move on.
+  function advanceQuestion() {
+    answeredRef.current++;
+    setAnsweredCount(answeredRef.current);
+    quizRef.questionNumber++;
+    startNewQuestion();
+  }
 
   // Generate question based on type
   function generateProblemSet() {
@@ -139,8 +184,7 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
       countryNames = countryNames.filter((name) => !countryMeta[name].island);
     }
 
-    // shuffle the array
-    const shuffled = [...countryNames].sort(() => Math.random() - 0.5);
+    const shuffled = shuffle(countryNames);
 
     // determine length
     const length =
@@ -148,8 +192,6 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
         ? shuffled.length
         : Math.min(quizLength, shuffled.length);
 
-    // const country = shuffled[length - 1]; // Get the last country in the selected slice
-    // const index = length - 1;
     return shuffled.slice(0, length).map((country, index) => {
       const type =
         quizType === 'mixed'
@@ -173,6 +215,8 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
   function hydrateProblemSet(raw) {
     return (raw || []).map((q, index) => ({
       id: `${q.country}-${index}`,
+      // Position in the round; the server uses it to reject out-of-order answers.
+      index,
       country: q.country,
       type: q.type,
       flag: countryMeta[q.country]?.flag,
@@ -190,22 +234,20 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
     isMultiplayerRef.current = isMulti;
     setStandings([]);
     setWaitingForPlayers(false);
-    if (questionTimer != null) {
-      setTurnTimer(questionTimer);
-      turnTimerRef.current = questionTimer;
-    }
+    // Only the ref: a multiplayer round's timer must not overwrite the player's
+    // own solo setting.
+    turnTimerRef.current = questionTimer ?? 0;
     setQuizMode(true);
     setIsOpen(true);
     setScore(0);
     scoreRef.current = 0;
-    setTotalAttempts(0);
+    setAnsweredCount(startIndex);
     setCorrectFirstTry(0);
     correctFirstTryRef.current = 0;
     setStreak(0);
     setTimeElapsed(0);
     setMaxStreak(0);
     quizRef.questionNumber = startIndex + 1;
-    setQuestionHistory([]);
     setShowSummary(false);
     clearAllCountryColors();
 
@@ -231,6 +273,9 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
     scoreRef.current = mine.score;
     setCorrectFirstTry(mine.correctFirstTry);
     correctFirstTryRef.current = mine.correctFirstTry;
+    const streakNow = Number(payload.streak) || 0;
+    setStreak(streakNow);
+    setMaxStreak(streakNow);
   }
 
   function clearQuestionTimer() {
@@ -268,18 +313,18 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
     clearQuestionTimer();
     const limit = turnTimerRef.current;
     if (limit > 0) {
+      // Count down from a deadline and keep side effects out of state updaters:
+      // StrictMode runs updaters twice, which used to time out two questions.
+      const deadline = Date.now() + limit * 1000;
       setQuestionSecondsLeft(limit);
       questionTimerRef.current = setInterval(() => {
-        setQuestionSecondsLeft((prev) => {
-          if (prev == null) return prev;
-          if (prev <= 1) {
-            clearInterval(questionTimerRef.current);
-            questionTimerRef.current = null;
-            queueMicrotask(() => handleTimeout());
-            return 0;
-          }
-          return prev - 1;
-        });
+        const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        setQuestionSecondsLeft(left);
+        if (left === 0) {
+          clearInterval(questionTimerRef.current);
+          questionTimerRef.current = null;
+          handleTimeout();
+        }
       }, 1000);
     }
   }
@@ -297,25 +342,17 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
     );
     question.attempts = 0;
 
-    setFeedbackType('timeout');
-    setFeedback(`Time's up! The answer was ${question.country}`);
-    setShowFeedback(true);
+    flashFeedback('timeout', `Time's up! The answer was ${question.country}`, 3000);
 
     highlightCountry(question.country, BORDER_LINE_COLOR_WRONG, { flash: true });
-    if (!isMultiplayerRef.current) {
+    if (isMultiplayerRef.current) {
+      skipOnServer(question);
+    } else {
       findLocation();
     }
 
-    setQuestionHistory((prev) => [...prev, { ...question, result: 'timeout' }]);
     setStreak(0);
-
-    answeredRef.current++;
-    quizRef.questionNumber++;
-    startNewQuestion();
-    publishScore(false);
-    setTimeout(() => {
-      setShowFeedback(false);
-    }, 3000);
+    advanceQuestion();
   }
 
   // Handle globe click
@@ -327,9 +364,38 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
 
     const question = quizRef.current;
     const correctCountry = question.country;
+    const isCorrect = clickedCountry === correctCountry;
     question.attempts++;
 
-    if (clickedCountry === correctCountry) {
+    if (isMultiplayerRef.current) {
+      // The globe reacts right away; the server's ack decides the points.
+      multiplayerRef.current.actions.submitAnswer(
+        question.index,
+        clickedCountry,
+        (res) => {
+          applyServerScore(res);
+          if (!res?.ok || !res.correct) return;
+          flashFeedback(
+            'correct',
+            res.late
+              ? `✅ ${clickedCountry} is correct, but time was up. +0 points`
+              : `✅ ${clickedCountry} is correct! +${res.points} points${
+                  question.firstTry ? ' (First try!)' : ''
+                }`,
+            2000
+          );
+        }
+      );
+    }
+
+    if (isCorrect && isMultiplayerRef.current) {
+      clearInterval(timerRef.current);
+      clearQuestionTimer();
+      flashFeedback('correct', `✅ ${clickedCountry} is correct!`, 2000);
+      clearAllCountryColors();
+      highlightCountry(correctCountry, BORDER_LINE_COLOR_CORRECT);
+      advanceQuestion();
+    } else if (isCorrect) {
       // Correct answer
       clearInterval(timerRef.current);
       clearQuestionTimer();
@@ -354,48 +420,30 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
         return newStreak;
       });
 
-      // TODO: If 0 points, show why (e.g. used hint)
-      setFeedbackType('correct');
-      setFeedback(
-        `✅ ${clickedCountry} is correct! +${points} points${
-          question.firstTry ? ' (First try!)' : ''
-        }`
+      const note = question.usedHint
+        ? ' (hint used)'
+        : question.firstTry
+          ? ' (First try!)'
+          : '';
+      flashFeedback(
+        'correct',
+        `✅ ${clickedCountry} is correct! +${points} points${note}`,
+        2000
       );
-      setShowFeedback(true);
 
       clearAllCountryColors();
       highlightCountry(correctCountry, BORDER_LINE_COLOR_CORRECT);
 
-      // Add to history
-      setQuestionHistory((prev) => [
-        ...prev,
-        { ...question, result: 'correct', points },
-      ]);
-
-      answeredRef.current++;
-      quizRef.questionNumber++;
-      startNewQuestion();
-      publishScore(false);
-      setTimeout(() => {
-        setShowFeedback(false);
-      }, 2000);
+      advanceQuestion();
     } else {
       // Wrong answer
       question.firstTry = false;
       setStreak(0);
 
-      setFeedbackType('incorrect');
-      setFeedback(`❌ ${clickedCountry} is wrong! Try again...`);
-      setShowFeedback(true);
+      flashFeedback('incorrect', `❌ ${clickedCountry} is wrong! Try again...`, 2000);
 
       highlightCountry(clickedCountry, BORDER_LINE_COLOR_WRONG, { flash: true });
-
-      // setTimeout(() => {
-      //   setShowFeedback(false);
-      // }, 1000);
     }
-
-    setTotalAttempts((prev) => prev + 1); // TODO: Is this even used anymore? question.attemps
   }
 
   // Calculate points based on performance
@@ -412,7 +460,7 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
     if (question.timeSpent < 10) points += 3;
 
     // Streak bonus
-    if (streak > 0) points += Math.min(streak, 5);
+    points += streak;
 
     return points;
   }
@@ -424,7 +472,10 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
     const countryFeature = stateRef.current.countriesByName?.[countryName];
     if (!countryFeature?.geometry) return;
 
+    // A hinted answer scores nothing and doesn't count toward accuracy
+    // (or the first-try tiebreak in multiplayer).
     quizRef.current.usedHint = true;
+    quizRef.current.firstTry = false;
 
     const focus = getCountryFocus(countryFeature.geometry);
     if (focus && stateRef.current.moveCameraToCountry) {
@@ -581,22 +632,12 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
     requestAnimationFrame(tick);
   }
 
-  function unhighlightCountry(name) {
-    clearHighlightAnim(name);
-    const info = stateRef.current.paintedBorders?.[name];
-    if (info?.vertices) {
-      paintVertexIndices(info.vertices, BORDER_LINE_COLOR);
-    }
-    if (stateRef.current.paintedBorders) {
-      delete stateRef.current.paintedBorders[name];
-    }
-    // Restore any remaining highlights that shared edges with this country
-    reapplyPaintedBorders();
-  }
-
   // Quiz control functions
   function startQuiz() {
-    beginWithProblems(generateProblemSet(), { multiplayer: false });
+    beginWithProblems(generateProblemSet(), {
+      multiplayer: false,
+      questionTimer: turnTimer,
+    });
   }
 
   function backToLobby() {
@@ -607,24 +648,18 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
   }
 
   function nextQuestion() {
-    setTotalAttempts((prev) => prev + 1); // TODO: Is question.attempts still used/needed??
-
+    skipOnServer(quizRef.current);
     clearAllCountryColors();
     clearQuestionTimer();
-    setShowFeedback(false);
-    answeredRef.current++;
-    quizRef.questionNumber++;
-    startNewQuestion();
-    publishScore(false);
+    hideFeedback();
+    advanceQuestion();
   }
 
   function endQuiz() {
     setQuizMode(false);
     setQuizQuestion(null);
 
-    setFeedbackType('');
-    setFeedback(``);
-    setShowFeedback(false);
+    hideFeedback();
 
     clearAllCountryColors();
     if (timerRef.current) {
@@ -635,7 +670,7 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
     if (isMultiplayerRef.current) {
       // Report in, then let the server call the round: it finishes on its own
       // once every connected player is done (or the round times out).
-      publishScore(true);
+      reportDone();
       setWaitingForPlayers(true);
     } else {
       setShowSummary(true);
@@ -645,6 +680,7 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
 
   // Cleanup on unmount
   useEffect(() => {
+    const state = stateRef.current;
     return () => {
       if (timerRef.current) {
         clearInterval(timerRef.current);
@@ -652,15 +688,16 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
       if (questionTimerRef.current) {
         clearInterval(questionTimerRef.current);
       }
-      const anims = stateRef.current.highlightAnims;
+      clearTimeout(feedbackTimerRef.current);
+      const anims = state.highlightAnims;
       if (anims) {
         for (const anim of Object.values(anims)) anim.cancelled = true;
-        stateRef.current.highlightAnims = {};
+        state.highlightAnims = {};
       }
-      const painted = stateRef.current.paintedBorders;
+      const painted = state.paintedBorders;
       if (painted) {
         const white = new THREE.Color(BORDER_LINE_COLOR);
-        const geom = stateRef.current.bordersGeometry;
+        const geom = state.bordersGeometry;
         const colors = geom?.getAttribute('color');
         if (colors) {
           for (const info of Object.values(painted)) {
@@ -670,7 +707,7 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
           }
           colors.needsUpdate = true;
         }
-        stateRef.current.paintedBorders = {};
+        state.paintedBorders = {};
       }
     };
   }, [stateRef]);
@@ -737,7 +774,7 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
               <li>
                 <strong>Find Location:</strong> Moves camera to the correct
                 location. In doing so, you will not get any points for that
-                question
+                question, and it won&apos;t count toward your accuracy
               </li>
             </ul>
           </div>
@@ -861,6 +898,20 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
                     </div>
 
                     <div className="form-group">
+                      <label>Time per Question</label>
+                      <Select
+                        value={turnTimer}
+                        onChange={(e) => setTurnTimer(Number(e.target.value))}
+                      >
+                        {TURN_TIMER_OPTIONS.map((s) => (
+                          <option key={s} value={s}>
+                            {s === 0 ? 'Off' : `${s} seconds`}
+                          </option>
+                        ))}
+                      </Select>
+                    </div>
+
+                    <div className="form-group">
                       <label>
                         <input
                           type="checkbox"
@@ -944,14 +995,6 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
             <div className="question-display">
               {quizQuestion ? (
                 <div>
-                  {/* <div className="question-type">
-                    {quizQuestion.type === 'flag'
-                      ? '🏁 Flag Recognition'
-                      : quizQuestion.type === 'capital'
-                      ? '🏛️ Capital City'
-                      : '🌍 Country Name'}
-                  </div> */}
-
                   {quizQuestion.type === 'flag' ? (
                     <div className="question-content">
                       <img
@@ -1108,9 +1151,15 @@ const QuizMenu = forwardRef(({ countryMeta, stateRef, onQuizStart }, ref) => {
             <div className="summary-score">
               <div className="score-number">{score} points</div>
               <div className="score-details">
-                {correctFirstTry} / {quizRef.problemSet.length} correct (
+                {correctFirstTry} / {answeredCount} correct first try (
                 {accuracy}% accuracy)
               </div>
+              {answeredCount < (quizRef.problemSet?.length ?? 0) && (
+                <div className="score-details">
+                  Ended after {answeredCount} of {quizRef.problemSet.length}{' '}
+                  questions
+                </div>
+              )}
             </div>
 
             <div className="summary-stats">

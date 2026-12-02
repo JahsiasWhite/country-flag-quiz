@@ -1,0 +1,43 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "web",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": [
+        "/c",
+        "set VITE_WS_URL=http://localhost:3002&& npm run dev"
+      ],
+      "port": 5173
+    },
+    {
+      "name": "web-solo",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": [
+        "vite",
+        "--port",
+        "5180",
+        "--strictPort"
+      ],
+      "port": 5180
+    },
+    {
+      "name": "lobby-3003",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": [
+        "/c",
+        "set PORT=3003&& node server/index.js"
+      ],
+      "port": 3003
+    },
+    {
+      "name": "web-3003",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": [
+        "/c",
+        "set VITE_WS_URL=http://localhost:3003&& npx vite --port 5190 --strictPort"
+      ],
+      "port": 5190
+    }
+  ]
+}

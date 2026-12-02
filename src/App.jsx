@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import RBush from 'rbush';
@@ -9,7 +9,6 @@ import QuizMenu from './QuizMenu.jsx';
 import {
   BORDER_LINE_COLOR,
   FULL_BRIGHTNESS,
-  WIKI_TITLE_OVERRIDES,
   BACKGROUND_COLOR,
 } from './constants.js';
 import {
@@ -122,31 +121,19 @@ async function cachedJSON(url) {
 
 export default function GlobeWikipediaApp() {
   const mountRef = useRef(null);
-  const tooltipRef = useRef(null);
   const [hoverInfo, setHoverInfo] = useState(null);
+  // Which country the info card shows, and the card itself, so moving within
+  // one country just slides the card instead of re-rendering the app.
+  const hoverNameRef = useRef(null);
+  const hoverCardRef = useRef(null);
   const [status, setStatus] = useState('Loading globe…');
-  const [highResTextures, setHighResTextures] = useState(false);
   const stateRef = useRef({ features: [] });
   const quizRef = useRef(null);
-
-  // Effect to update textures when highResTextures changes
-  useEffect(() => {
-    stateRef.current.highResTextures = highResTextures;
-    if (stateRef.current.reloadTextures) {
-      stateRef.current.reloadTextures();
-    }
-  }, [highResTextures]);
 
   useEffect(() => {
     const mount = mountRef.current;
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(BACKGROUND_COLOR);
-
-    // const cube = new THREE.Mesh(
-    //   new THREE.BoxGeometry(1, 1, 1),
-    //   new THREE.MeshNormalMaterial()
-    // );
-    // scene.add(cube);
 
     const camera = new THREE.PerspectiveCamera(
       55,
@@ -167,7 +154,6 @@ export default function GlobeWikipediaApp() {
     controls.minDistance = 2.2;
     controls.maxDistance = 8;
 
-    // TODO: TESTING FOR MOBILE
     controls.panSpeed = 0.5;
     controls.rotateSpeed = 0.8;
     function updateControlSpeeds() {
@@ -257,37 +243,13 @@ export default function GlobeWikipediaApp() {
 
     const sphereGeo = new THREE.SphereGeometry(R, 96, 96);
     const texLoader = new THREE.TextureLoader();
-    const earthTexUrl = highResTextures
-      ? '/21k_earth_daymap.png'
-      : '/8k_earth_daymap.jpg';
-    const bumpUrl = '/8k_earth_normal_map.jpg';
-    const specUrl = '/8k_earth_specular_map.jpg';
+    const material = new THREE.MeshPhongMaterial({ color: 0xffffff, shininess: 8 });
 
-    const material = new THREE.MeshPhongMaterial({ color: 0xffffff });
-
-    const loadTextures = () => {
-      // const currentEarthTexUrl = stateRef.current.highResTextures
-      //   ? '/21k_earth_daymap.png'
-      //   : '/8k_earth_daymap.jpg';
-      const currentEarthTexUrl = '/8k_earth_daymap.jpg';
-      Promise.all([
-        new Promise((res) => texLoader.load(currentEarthTexUrl, res)),
-        // new Promise((res) => texLoader.load(bumpUrl, res)),
-        // new Promise((res) => texLoader.load(specUrl, res)),
-      ]).then(([map, bumpMap, specMap]) => {
-        map.anisotropy = 8;
-        material.map = map;
-        material.bumpMap = bumpMap;
-        material.bumpScale = 0.03;
-        material.specularMap = specMap;
-        material.shininess = 8;
-        material.needsUpdate = true;
-      });
-    };
-
-    // Initial texture load
-    loadTextures();
-    stateRef.current.reloadTextures = loadTextures;
+    texLoader.load('/8k_earth_daymap.jpg', (map) => {
+      map.anisotropy = 8;
+      material.map = map;
+      material.needsUpdate = true;
+    });
     const globe = new THREE.Mesh(sphereGeo, material);
     group.add(globe);
 
@@ -306,9 +268,9 @@ export default function GlobeWikipediaApp() {
 
     const fetchBorders = async () => {
       setStatus('Loading country borders…');
-      const url =
-        'https://raw.githubusercontent.com/datasets/geo-countries/master/data/countries.geojson';
-      const geo = await cachedJSON(url);
+      // Simplified copy of the geo-countries dataset; regenerate with
+      // `npm run build:borders`.
+      const geo = await cachedJSON('/countries.geojson');
       const features = geo.features;
 
       const lineMat = new THREE.LineBasicMaterial({
@@ -475,11 +437,6 @@ export default function GlobeWikipediaApp() {
       stateRef.current.countriesByName = countriesByName;
       stateRef.current.tree = tree;
 
-      // Create country labels
-      const labelsGroup = new THREE.Group();
-      group.add(labelsGroup);
-      stateRef.current.labelsGroup = labelsGroup;
-
       setStatus('Ready');
     };
 
@@ -512,59 +469,71 @@ export default function GlobeWikipediaApp() {
         isDragging = true;
     }
 
+    // Globe point under a screen position, as [lon, lat], or null for space.
+    function pointAt(clientX, clientY) {
+      const rect = renderer.domElement.getBoundingClientRect();
+      mouse.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      mouse.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(mouse, camera);
+      const intersects = raycaster.intersectObject(globe, false);
+      if (!intersects.length) return null;
+      const p = intersects[0].point.clone().normalize();
+      const lat = 90 - (Math.acos(p.y) * 180) / Math.PI;
+      let lon = (Math.atan2(p.z, -p.x) * 180) / Math.PI - 180;
+      if (lon < -180) lon += 360;
+      if (lon > 180) lon -= 360;
+      return [lon, lat];
+    }
+
+    function hideInfo() {
+      if (hoverNameRef.current === null) return;
+      hoverNameRef.current = null;
+      setHoverInfo(null);
+    }
+
+    // Shows the country info card next to a screen position, kept on screen.
+    function showInfo(feature, clientX, clientY) {
+      const rect = renderer.domElement.getBoundingClientRect();
+      const tooltipWidth = 260;
+      const tooltipHeight = 80;
+      const padding = 20;
+
+      let x = clientX - rect.left + padding;
+      let y = clientY - rect.top;
+      if (x + tooltipWidth > rect.width) {
+        x = clientX - rect.left - tooltipWidth - padding;
+      }
+      if (y + tooltipHeight > rect.height) {
+        y = clientY - rect.top - tooltipHeight - padding;
+      }
+      x = Math.max(padding, x);
+      y = Math.max(padding, y);
+
+      // Same country: just move the card.
+      if (hoverNameRef.current === feature.name && hoverCardRef.current) {
+        hoverCardRef.current.style.left = `${x}px`;
+        hoverCardRef.current.style.top = `${y}px`;
+        return;
+      }
+
+      hoverNameRef.current = feature.name;
+      const meta = countryMeta[feature.name] || {};
+      setHoverInfo({
+        country: meta.name || feature.name,
+        capital: meta.capital || '—',
+        flagUrl: meta.flag || null,
+        pos: { x, y },
+      });
+    }
+
     function onMouseMove(ev) {
       // Dont show hover info when in quiz mode
       if (quizRef.current && quizRef.current.quizMode) return;
 
-      const rect = renderer.domElement.getBoundingClientRect();
-      mouse.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
-      mouse.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
-      raycaster.setFromCamera(mouse, camera);
-      const intersects = raycaster.intersectObject(globe, false);
-      if (intersects.length) {
-        const p = intersects[0].point.clone().normalize();
-        const lat = 90 - (Math.acos(p.y) * 180) / Math.PI;
-        let lon = (Math.atan2(p.z, -p.x) * 180) / Math.PI - 180;
-        if (lon < -180) lon += 360;
-        if (lon > 180) lon -= 360;
-        const point = [lon, lat];
-        const feature = hitCountry(point, stateRef.current.tree);
-        if (feature) {
-          const meta = countryMeta[feature.name] || {};
-          const tooltipWidth = 260;
-          const tooltipHeight = 80;
-          const padding = 20;
-
-          // Calculate position with boundary detection
-          let x = ev.clientX - rect.left + padding;
-          let y = ev.clientY - rect.top;
-
-          // Check right boundary
-          if (x + tooltipWidth > rect.width) {
-            x = ev.clientX - rect.left - tooltipWidth - padding;
-          }
-
-          // Check bottom boundary
-          if (y + tooltipHeight > rect.height) {
-            y = ev.clientY - rect.top - tooltipHeight - padding;
-          }
-
-          // Ensure tooltip doesn't go off the left or top
-          x = Math.max(padding, x);
-          y = Math.max(padding, y);
-
-          setHoverInfo({
-            country: meta.name || feature.name,
-            capital: meta.capital || '—',
-            flagUrl: meta.flag || null,
-            pos: { x, y },
-          });
-        } else {
-          setHoverInfo(null);
-        }
-      } else {
-        setHoverInfo(null);
-      }
+      const point = pointAt(ev.clientX, ev.clientY);
+      const feature = point && hitCountry(point, stateRef.current.tree);
+      if (feature) showInfo(feature, ev.clientX, ev.clientY);
+      else hideInfo();
     }
 
     function hitCountry(point, tree) {
@@ -614,77 +583,21 @@ export default function GlobeWikipediaApp() {
       return bestTiny;
     }
 
-    async function updateHover(feature, screenPos) {
-      const countryName = feature.name;
-      const title = WIKI_TITLE_OVERRIDES[countryName] || countryName;
-      // const wikiUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
-      //   title
-      // )}`;
-      const wikiUrl = '';
-
-      try {
-        const [wiki, countries] = await Promise.allSettled([
-          cachedJSON(wikiUrl),
-        ]);
-
-        let summary = '';
-        let capital = '—';
-        let flagUrl = null;
-        if (wiki.status === 'fulfilled') {
-          setStatus(`Loaded data for ${countryName}`);
-          summary = wiki.value.extract;
-          flagUrl = wiki.value.thumbnail?.source || null;
-        }
-        if (
-          countries.status === 'fulfilled' &&
-          Array.isArray(countries.value) &&
-          countries.value[0]
-        ) {
-          capital = countries.value[0].capital?.[0] || '—';
-          flagUrl =
-            countries.value[0].flags?.svg ||
-            countries.value[0].flags?.png ||
-            null;
-        }
-        setHoverInfo({
-          country: countryName,
-          capital,
-          flagUrl,
-          summary,
-          pos: screenPos,
-        });
-      } catch (e) {
-        setHoverInfo({
-          country: countryName,
-          capital: '—',
-          flagUrl: null,
-          summary: '',
-          pos: screenPos,
-        });
-      }
-    }
-
-    // TODO: Can i combine this with onMouseMove?
     function onClick(ev) {
       if (isDragging) return;
-      const rect = renderer.domElement.getBoundingClientRect();
-      mouse.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
-      mouse.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+      const point = pointAt(ev.clientX, ev.clientY);
+      const feature = point && hitCountry(point, stateRef.current.tree);
+      const quizMode = Boolean(quizRef.current?.quizMode);
 
-      raycaster.setFromCamera(mouse, camera);
-      const intersects = raycaster.intersectObject(globe, false);
-      if (intersects.length) {
-        const p = intersects[0].point.clone().normalize();
-        const lat = 90 - (Math.acos(p.y) * 180) / Math.PI;
-        let lon = (Math.atan2(p.z, -p.x) * 180) / Math.PI - 180;
-        if (lon < -180) lon += 360;
-        if (lon > 180) lon -= 360;
-        const point = [lon, lat];
+      // Outside a quiz, a tap shows the same card a mouse gets on hover —
+      // phones have no hover, so this is how they explore.
+      if (!quizMode) {
+        if (feature) showInfo(feature, ev.clientX, ev.clientY);
+        else hideInfo();
+      }
 
-        const feature = hitCountry(point, stateRef.current.tree);
-        if (feature) {
-          quizRef.current?.handleGlobeClick(feature.name);
-        }
+      if (feature) {
+        quizRef.current?.handleGlobeClick(feature.name);
       }
     }
 
@@ -704,6 +617,8 @@ export default function GlobeWikipediaApp() {
         Math.abs(touch.clientY - touchStartPos.y) > 2
       ) {
         isDragging = true;
+        // The card would be left pointing at the wrong spot once the globe turns.
+        hideInfo();
       }
     }
     function onTouchEnd(ev) {
@@ -763,7 +678,7 @@ export default function GlobeWikipediaApp() {
         ref={mountRef}
         style={{
           width: '100%',
-          height: '100vh',
+          height: '100dvh',
           position: 'absolute',
           top: 0,
           left: 0,
@@ -780,7 +695,7 @@ export default function GlobeWikipediaApp() {
 
       {hoverInfo && (
         <div
-          ref={tooltipRef}
+          ref={hoverCardRef}
           className="hover-info"
           style={{
             top: `${hoverInfo.pos.y}px`,
@@ -809,24 +724,6 @@ export default function GlobeWikipediaApp() {
             <span style={{ fontWeight: '500' }}>Capital:</span>{' '}
             {hoverInfo.capital}
           </div>
-          {/* {hoverInfo.summary && (
-            <div
-              style={{
-                fontSize: '12px',
-                color: '#334155',
-                marginTop: '6px',
-                overflow: 'hidden',
-                display: '-webkit-box',
-                WebkitLineClamp: 5,
-                WebkitBoxOrient: 'vertical',
-              }}
-            >
-              {hoverInfo.summary}
-            </div>
-          )}
-          <div style={{ marginTop: '6px', fontSize: '10px', color: '#64748b' }}>
-            Data: Wikipedia & REST Countries
-          </div> */}
         </div>
       )}
 
@@ -835,40 +732,11 @@ export default function GlobeWikipediaApp() {
         countryMeta={countryMeta}
         stateRef={stateRef}
         ref={quizRef}
-        onQuizStart={() => setHoverInfo(null)}
-      />
-
-      {/* Globe Controls */}
-      {/* TODO: Find a better way to load high-res textures, then reenable this */}
-      {/* <div
-        style={{
-          position: 'absolute',
-          top: 10,
-          left: 10,
-          padding: '10px',
-          background: 'rgba(0,0,0,0.6)',
-          color: 'white',
-          borderRadius: '12px',
-          minWidth: 200,
+        onQuizStart={() => {
+          hoverNameRef.current = null;
+          setHoverInfo(null);
         }}
-      >
-        <div style={{ fontWeight: 700, marginBottom: 6 }}>Globe Options</div>
-        <label
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            fontSize: 14,
-          }}
-        >
-          <input
-            type="checkbox"
-            checked={highResTextures}
-            onChange={(e) => setHighResTextures(e.target.checked)}
-          />
-          High-Res Textures
-        </label>
-      </div> */}
+      />
     </div>
   );
 }

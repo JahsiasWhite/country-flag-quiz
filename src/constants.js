@@ -19,6 +19,8 @@ export const WIKI_TITLE_OVERRIDES = {
   'Timor-Leste': 'East Timor',
 };
 
+export const TURN_TIMER_OPTIONS = [0, 10, 15, 20, 30, 45, 60];
+
 export const QUESTION_TYPES = [
   {
     value: 'flag',
